@@ -6,6 +6,26 @@ import type { MonitoredURL, URLCheck, Incident, AlertConfig } from "../types";
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:3000";
 
+// Callback para obter access token (será configurado pelo AuthContext)
+let getAccessToken: (() => string | null) | null = null;
+// Callback para refresh token (será configurado pelo AuthContext)
+let refreshToken: (() => Promise<void>) | null = null;
+// Callback para logout (será configurado pelo AuthContext)
+let logout: (() => Promise<void>) | null = null;
+
+/**
+ * Configura callbacks para autenticação
+ */
+export function configureApiServiceAuth(config: {
+  getAccessToken: () => string | null;
+  refreshToken: () => Promise<void>;
+  logout: () => Promise<void>;
+}) {
+  getAccessToken = config.getAccessToken;
+  refreshToken = config.refreshToken;
+  logout = config.logout;
+}
+
 class ApiService {
   private baseURL: string;
 
@@ -15,23 +35,57 @@ class ApiService {
 
   private async request<T>(
     endpoint: string,
-    options: RequestInit = {}
+    options: RequestInit = {},
+    retryCount = 0
   ): Promise<T> {
     const url = `${this.baseURL}${endpoint}`;
 
+    // Obter access token se disponível
+    const token = getAccessToken?.() || null;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(options.headers as Record<string, string>),
+    };
+
+    // Adicionar Authorization header se token disponível
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+
     const defaultOptions: RequestInit = {
-      headers: {
-        "Content-Type": "application/json",
-        ...options.headers,
-      },
+      headers,
     };
 
     const response = await fetch(url, { ...defaultOptions, ...options });
 
+    // Se token expirado (401) e temos refresh token, tentar refresh e repetir requisição
+    if (response.status === 401 && refreshToken && retryCount === 0) {
+      try {
+        await refreshToken();
+        // Repetir requisição com novo token
+        return this.request<T>(endpoint, options, retryCount + 1);
+      } catch (error) {
+        // Se refresh falhar, fazer logout
+        if (logout) {
+          await logout();
+        }
+        throw new Error("Sessão expirada. Por favor, faça login novamente.");
+      }
+    }
+
     if (!response.ok) {
       const errorText = await response.text();
+      let errorMessage = `API Error: ${response.status} - ${errorText}`;
+
+      try {
+        const errorData = JSON.parse(errorText);
+        errorMessage = errorData.error || errorData.message || errorMessage;
+      } catch {
+        // Se não for JSON, usar o texto original
+      }
+
       console.error(`API Error: ${response.status} - ${errorText}`);
-      throw new Error(`API Error: ${response.status} - ${errorText}`);
+      throw new Error(errorMessage);
     }
 
     // Para respostas vazias (como 204 No Content em DELETE), retorna void
